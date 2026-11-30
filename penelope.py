@@ -3763,6 +3763,39 @@ class Session:
 		)
 		return path if (isinstance(path, str) and path.startswith("/")) else False
 
+	def _upload_via_http(self, data, remote_temp):
+		"""Let a Unix target fetch an upload archive before the agent is available."""
+		client = self.bin['curl'] or self.bin['wget']
+		if not client:
+			return False
+
+		with ExitStack() as stack:
+			with tempfile.NamedTemporaryFile(suffix='.tar.gz', delete=False) as archive:
+				archive.write(data)
+				local_path = archive.name
+			stack.callback(lambda: os.path.exists(local_path) and os.remove(local_path))
+
+			server = FileServer(port=0, host=self._host, url_prefix=rand(8), quiet=True)
+			urlpath = server.add(local_path)
+			server.start()
+			stack.callback(lambda: server.term.wait(options.timeout_short))
+			stack.callback(server.stop)
+			if not server.init.wait(options.timeout_short) or not hasattr(server, 'id'):
+				return False
+
+			url = shlex.quote(f'http://{self._host}:{server.port}{urlpath}')
+			if self.bin['curl']:
+				cmd = f'{shlex.quote(client)} -fsS --connect-timeout 5 --max-time 180 -o {remote_temp} {url}'
+			else:
+				cmd = f'{shlex.quote(client)} -q -T 10 -t 1 -O {remote_temp} {url}'
+			logger.info('Target fetching upload over HTTP...')
+			response = self.exec(
+				f'{cmd} >/dev/null 2>&1 && '
+				f'[ "$(wc -c < {remote_temp})" -eq {len(data)} ] && printf UPLOAD_OK',
+				value=True, timeout=None
+			)
+			return response == 'UPLOAD_OK'
+
 	def need_binary(self, name, url):
 		if self.OS == "Unix" and not self.exec_tmp:
 			logger.error(f"No writable+executable directory on the target; cannot deploy {name}")
@@ -4845,25 +4878,38 @@ class Session:
 
 				logger.trace(paint(f"⇥ Uploading to {destination}").cyan)
 				pbar = PBar(raw_size, caption=f" {paint('⤷').softorange} ", barlen=30, metric=Size)
-				slice_size = max(3, options.upload_chunk_size // 4 * 3)
-				sent = 0
-				for offset in range(0, raw_size, slice_size):
-					chunk = base64.b64encode(raw[offset:offset + slice_size])
-					body = b"\n".join(chunks(chunk, 512)).decode()
-					term = "UP_" + rand(16)
-					response = self.exec(f"cat >> {qtemp} <<'{term}'\n{body}\n{term}\n:")
-					if response is False:
+				http_uploaded = self._upload_via_http(raw, qtemp)
+				if http_uploaded:
+					pbar.update(pbar.end)
+				else:
+					logger.debug('Direct HTTP upload unavailable; using shell transfer')
+					# A failed HTTP fetch may have left a partial archive.
+					if self.exec(f'rm -f -- {qtemp}; echo $?', value=True) != '0':
 						pbar.terminate()
-						logger.error("Upload interrupted")
-						if not remove_remote_upload_temp():
-							logger.warning(f"Remote temporary file may remain: {temp}")
+						logger.error(f'Cannot clear partial upload: {temp}')
 						return []
-					sent = min(offset + slice_size, raw_size)
-					pbar.update(sent - pbar.pos)
+					slice_size = max(3, options.upload_chunk_size // 4 * 3)
+					sent = 0
+					for offset in range(0, raw_size, slice_size):
+						chunk = base64.b64encode(raw[offset:offset + slice_size])
+						body = b"\n".join(chunks(chunk, 512)).decode()
+						term = "UP_" + rand(16)
+						response = self.exec(f"cat >> {qtemp} <<'{term}'\n{body}\n{term}\n:")
+						if response is False:
+							pbar.terminate()
+							logger.error("Upload interrupted")
+							if not remove_remote_upload_temp():
+								logger.warning(f"Remote temporary file may remain: {temp}")
+							return []
+						sent = min(offset + slice_size, raw_size)
+						pbar.update(sent - pbar.pos)
 
 				logger.debug(paint("--- Remote unpacking...").blue)
 				dest = f"-C {shlex.quote(destination)}"
-				cmd = f"{{ base64 -d 2>/dev/null || base64 -D; }} < {qtemp} | tar xz {dest} 2>&1; temp=$?"
+				if http_uploaded:
+					cmd = f"tar xzf {qtemp} {dest} 2>&1; temp=$?"
+				else:
+					cmd = f"{{ base64 -d 2>/dev/null || base64 -D; }} < {qtemp} | tar xz {dest} 2>&1; temp=$?"
 				response = self.exec(cmd, value=True)
 				exit_code = self.exec("echo $temp", value=True)
 				if not remove_remote_upload_temp():
