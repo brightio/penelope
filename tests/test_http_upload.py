@@ -31,6 +31,18 @@ class HTTPUploadTests(unittest.TestCase):
 				with open(remote_temp, 'rb') as archive:
 					self.assertEqual(archive.read(), data)
 
+	def test_parallel_transfer_reports_progress(self):
+		data = os.urandom(8 * 1024 * 1024)
+		with tempfile.TemporaryDirectory() as directory:
+			remote_temp = os.path.join(directory, 'archive.tar.gz')
+			progress = []
+			target = ShellTarget('curl')
+			self.assertTrue(target._upload_via_http(data, remote_temp, progress.append))
+			self.assertEqual(sum(progress), len(data))
+			self.assertGreater(len(progress), 1)
+			with open(remote_temp, 'rb') as archive:
+				self.assertEqual(archive.read(), data)
+
 	def test_no_http_client_uses_existing_transfer(self):
 		self.assertFalse(ShellTarget(None)._upload_via_http(b'data', '/tmp/unused'))
 

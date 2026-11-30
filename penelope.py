@@ -3763,37 +3763,53 @@ class Session:
 		)
 		return path if (isinstance(path, str) and path.startswith("/")) else False
 
-	def _upload_via_http(self, data, remote_temp):
+	def _upload_via_http(self, data, remote_temp, progress=None):
 		"""Let a Unix target fetch an upload archive before the agent is available."""
 		client = self.bin['curl'] or self.bin['wget']
 		if not client:
 			return False
 
 		with ExitStack() as stack:
-			with tempfile.NamedTemporaryFile(suffix='.tar.gz', delete=False) as archive:
-				archive.write(data)
-				local_path = archive.name
-			stack.callback(lambda: os.path.exists(local_path) and os.remove(local_path))
-
-			server = FileServer(port=0, host=self._host, url_prefix=rand(8), quiet=True)
-			urlpath = server.add(local_path)
+			# Separate connections keep the transfer moving on high-latency,
+			# lossy links where one TCP stream has a small congestion window.
+			part_count = min(8, max(1, ceil(len(data) / (3 * 1024 * 1024))))
+			part_size = ceil(len(data) / part_count)
+			progress_lock = threading.Lock()
+			def report(size):
+				if progress:
+					with progress_lock:
+						progress(size)
+			server = FileServer(port=0, host=self._host, url_prefix=rand(8), quiet=True, progress=report)
+			urlpaths = []
+			for i in range(part_count):
+				with tempfile.NamedTemporaryFile(suffix='.part', delete=False) as archive:
+					archive.write(data[i * part_size:(i + 1) * part_size])
+					local_path = archive.name
+				stack.callback(lambda path=local_path: os.path.exists(path) and os.remove(path))
+				urlpaths.append(server.add(local_path))
 			server.start()
 			stack.callback(lambda: server.term.wait(options.timeout_short))
 			stack.callback(server.stop)
 			if not server.init.wait(options.timeout_short) or not hasattr(server, 'id'):
 				return False
 
-			url = shlex.quote(f'http://{self._host}:{server.port}{urlpath}')
-			if self.bin['curl']:
-				cmd = f'{shlex.quote(client)} -fsS --connect-timeout 5 --max-time 180 -o {remote_temp} {url}'
-			else:
-				cmd = f'{shlex.quote(client)} -q -T 10 -t 1 -O {remote_temp} {url}'
+			remote_parts = [shlex.quote(f'{remote_temp}.{i}') for i in range(part_count)]
+			commands = []
+			for i, (urlpath, part) in enumerate(zip(urlpaths, remote_parts)):
+				url = shlex.quote(f'http://{self._host}:{server.port}{urlpath}')
+				if self.bin['curl']:
+					fetch = f'{shlex.quote(client)} -fsS --connect-timeout 5 --speed-time 30 --speed-limit 1024 -o {part} {url}'
+				else:
+					fetch = f'{shlex.quote(client)} -q -T 10 -t 1 -O {part} {url}'
+				commands.append(f'{fetch} >/dev/null 2>&1 & p{i}=$!')
+			pids = ' '.join(f'$p{i}' for i in range(part_count))
+			cmd = '; '.join(commands) + '; '
+			cmd += f'ok=1; for pid in {pids}; do wait "$pid" || ok=0; done; '
+			cmd += f'if [ "$ok" -eq 1 ]; then cat {" ".join(remote_parts)} > {shlex.quote(remote_temp)}; fi; '
+			cmd += f'rm -f -- {" ".join(remote_parts)}; '
+			cmd += f'[ "$ok" -eq 1 ] && [ "$(wc -c < {shlex.quote(remote_temp)})" -eq {len(data)} ] && printf UPLOAD_OK'
 			logger.info('Target fetching upload over HTTP...')
-			response = self.exec(
-				f'{cmd} >/dev/null 2>&1 && '
-				f'[ "$(wc -c < {remote_temp})" -eq {len(data)} ] && printf UPLOAD_OK',
-				value=True, timeout=None
-			)
+			response = self.exec(cmd, value=True, timeout=None)
 			return response == 'UPLOAD_OK'
 
 	def need_binary(self, name, url):
@@ -4878,10 +4894,12 @@ class Session:
 
 				logger.trace(paint(f"⇥ Uploading to {destination}").cyan)
 				pbar = PBar(raw_size, caption=f" {paint('⤷').softorange} ", barlen=30, metric=Size)
-				http_uploaded = self._upload_via_http(raw, qtemp)
+				http_uploaded = self._upload_via_http(raw, temp, pbar.update)
 				if http_uploaded:
-					pbar.update(pbar.end)
+					pbar.update(pbar.end - pbar.pos)
 				else:
+					pbar.terminate()
+					pbar = PBar(raw_size, caption=f" {paint('⤷').softorange} ", barlen=30, metric=Size)
 					logger.debug('Direct HTTP upload unavailable; using shell transfer')
 					# A failed HTTP fetch may have left a partial archive.
 					if self.exec(f'rm -f -- {qtemp}; echo $?', value=True) != '0':
@@ -6424,7 +6442,7 @@ class cleanup(Module):
 					del session.uploaded_paths[item]
 
 class FileServer:
-	def __init__(self, *items, port=None, host=None, url_prefix=None, quiet=False, upload=False, upload_dir=None):
+	def __init__(self, *items, port=None, host=None, url_prefix=None, quiet=False, upload=False, upload_dir=None, progress=None):
 		self.port = options.default_fileserver_port if port is None else port
 		self.host = host or options.default_interface
 		self.host = Interfaces().translate(self.host)
@@ -6432,6 +6450,7 @@ class FileServer:
 		self.url_prefix = url_prefix + '/' if url_prefix else ''
 		self.quiet = quiet
 		self.upload = upload
+		self.progress = progress
 		self.upload_dir = os.path.abspath(normalize_path(upload_dir)) if upload_dir else os.getcwd()
 		self.init = threading.Event()
 		self.term = threading.Event()
@@ -6507,6 +6526,7 @@ class FileServer:
 
 	def _start(self):
 		filemap, host, port, url_prefix, quiet = self.filemap, self.host, self.port, self.url_prefix, self.quiet
+		progress = self.progress
 		upload, upload_dir = self.upload, self.upload_dir
 
 		class CustomTCPServer(socketserver.ThreadingTCPServer):
@@ -6542,6 +6562,16 @@ class FileServer:
 
 		from http.server import SimpleHTTPRequestHandler
 		class CustomHandler(SimpleHTTPRequestHandler):
+			def copyfile(self, source, outputfile):
+				if progress is None:
+					return super().copyfile(source, outputfile)
+				while True:
+					chunk = source.read(64 * 1024)
+					if not chunk:
+						break
+					outputfile.write(chunk)
+					progress(len(chunk))
+
 			def do_GET(self):
 				try:
 					if self.path == '/' + url_prefix:
